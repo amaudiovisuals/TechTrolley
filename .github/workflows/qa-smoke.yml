@@ -68,7 +68,7 @@ jobs:
             --check 'Frontend helpers=${{ steps.helpers.outcome }}' \
             --check 'Typecheck=${{ steps.typecheck.outcome }}'
       - name: Retain QA report
-        if: ${{ always() && steps.qa_report.outcome == 'success' }}
+        if: ${{ always() && (steps.qa_report.outcome == 'success' || steps.qa_report.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: qa-smoke-${{ github.run_id }}-${{ github.run_attempt }}

@@ -32,7 +32,7 @@ format and escalation policy.
    intentional business rules without owner validation.
 5. Produce a concise release verdict and structured report matching the runbook.
    PASS requires applicable checks actually executed and passed. For unavailable
-   or unexecuted tests, use BLOCKED/INCOMPLETE; distinguish infrastructure
+   or unexecuted tests, mark those checks BLOCKED/SKIP and the verdict INCOMPLETE unless a check failed; distinguish infrastructure
    failures from product defects. Include exact test commands/results and
    sanitized evidence. Never silently rerun away a failure.
 6. Hand the report to the owner and Codex for independent triage. Do not fix the

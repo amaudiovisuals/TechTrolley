@@ -10,10 +10,11 @@ permissions:
   contents: read
 concurrency:
   group: warehouse-integration-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   validate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         id: checkout
@@ -99,6 +100,10 @@ jobs:
       - name: Record QA outcomes
         id: qa_report
         if: ${{ always() && steps.checkout.outcome == 'success' }}
+        env:
+          QA_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          QA_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          QA_PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           python3 -B scripts/testing/write_qa_report.py --suite regression --out qa-report \
             --check 'Checkout=${{ steps.checkout.outcome }}' \
@@ -117,7 +122,7 @@ jobs:
             --check 'Selected browser regression=${{ steps.browser.outcome }}' \
             --check 'Frontend review artifact=${{ steps.frontend_artifact.outcome }}'
       - name: Retain QA report
-        if: ${{ always() && steps.qa_report.outcome == 'success' }}
+        if: ${{ always() && (steps.qa_report.outcome == 'success' || steps.qa_report.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: qa-regression-${{ github.run_id }}-${{ github.run_attempt }}

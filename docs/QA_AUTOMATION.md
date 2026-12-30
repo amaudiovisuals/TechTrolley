@@ -12,7 +12,7 @@ production release.
 - Pull requests, pushes to main and the warehouse integration branch, nightly
   (UTC 20:30, IST 02:00): the existing warehouse integration regression workflow.
 - Every workflow run writes a Markdown job summary and a revision-bound
-  JSON/Markdown artifact, including failed or skipped stages. Open the run under
+  JSON/Markdown artifact, including failed or skipped stages. For PRs, the report records the candidate head, base, PR number and exact tested merge revision separately; missing revision identity cannot yield PASS. Open the run under
   the repository's Actions tab. An interrupted run may lack an artifact; do not
   interpret that as passing.
 - The independent QA report is separate from deterministic CI. Invoke
@@ -36,7 +36,7 @@ production release.
 Run tests from an exact clean candidate. Use Python 3.12 and the hash-checked
 `backend/requirements.lock`; Node 24, `npm ci --ignore-scripts` in frontend,
 and the locked Playwright Chromium. Read the existing workflow for install and
-test commands. Use the disposable SQLite runner and private PostgreSQL harness;
+test commands. When the local runtime differs, matching CI evidence for the exact revision may cover unchanged suites; record unexecuted local checks explicitly. Use the disposable SQLite runner and private PostgreSQL harness;
 never connect to production to test. CI's browser selection is a subset, not
 proof of full end-to-end, physical device or manual acceptance coverage.
 
