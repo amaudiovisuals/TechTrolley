@@ -1,0 +1,77 @@
+name: QA smoke checks
+on:
+  push:
+    branches-ignore: [main, codex/shared-warehouse-integration]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qa-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+      - name: Check QA report writer
+        id: report_test
+        run: python -B -m unittest discover -s scripts/testing -p test_qa_report.py
+      - name: Install hash-checked backend dependencies
+        id: backend_deps
+        run: python -m pip install --require-hashes -r backend/requirements.lock
+      - name: Check disposable schema
+        id: schema
+        run: python -B scripts/testing/run_backend_tests.py --check-schema
+      - name: Focused inventory and challan contracts
+        id: backend_smoke
+        run: python -B scripts/testing/run_backend_tests.py core.tests_step2 core.tests_hotfix_inventory core.tests_unit_challan_quantities
+      - uses: actions/setup-node@v4
+        id: node
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked frontend dependencies
+        id: frontend_deps
+        working-directory: frontend
+        run: npm ci --ignore-scripts
+      - name: Check quantity and challan helpers
+        id: helpers
+        run: |
+          node scripts/testing/frontend_step4b.cjs
+          node scripts/testing/frontend_challan_selection.cjs
+      - name: Frontend typecheck
+        id: typecheck
+        working-directory: frontend
+        run: npm run typecheck
+      - name: Record QA outcomes
+        id: qa_report
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        run: |
+          python3 -B scripts/testing/write_qa_report.py --suite smoke --out qa-report \
+            --check 'Checkout=${{ steps.checkout.outcome }}' \
+            --check 'Python setup=${{ steps.python.outcome }}' \
+            --check 'Report writer tests=${{ steps.report_test.outcome }}' \
+            --check 'Backend dependencies=${{ steps.backend_deps.outcome }}' \
+            --check 'Schema=${{ steps.schema.outcome }}' \
+            --check 'Focused backend tests=${{ steps.backend_smoke.outcome }}' \
+            --check 'Node setup=${{ steps.node.outcome }}' \
+            --check 'Frontend dependencies=${{ steps.frontend_deps.outcome }}' \
+            --check 'Frontend helpers=${{ steps.helpers.outcome }}' \
+            --check 'Typecheck=${{ steps.typecheck.outcome }}'
+      - name: Retain QA report
+        if: ${{ always() && steps.qa_report.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qa-report/
+          if-no-files-found: error
+          retention-days: 14
