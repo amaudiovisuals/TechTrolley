@@ -112,9 +112,9 @@ from rest_framework.permissions import AllowAny
 @transaction.atomic
 def asset_list(request):
     if request.method == 'GET':
-        from django.db.models import OuterRef, Subquery
+        from django.db.models import OuterRef, Subquery, Prefetch
         from django.db.models.functions import Coalesce
-        from .models import Conference
+        from .models import Conference, SubrentalTicketItem
         from django.db.models import Value
 
         # Optimized subqueries to get the current conference name without N+1 hits
@@ -130,7 +130,10 @@ def asset_list(request):
             'sub_assets',
             'sub_assets__assigned_to',
             'assigned_conferences',
-            'ticket_items__ticket__conference'
+            # Match the serializer's joined ticket/history lookup in one batch.
+            Prefetch('ticket_items',
+                     queryset=SubrentalTicketItem.objects.select_related('ticket__conference'),
+                     to_attr='_deployment_history_ticket_items'),
         )
         from .models import StaffAllocation
         from django.db.models import Exists

@@ -251,7 +251,12 @@ class AssetSerializer(serializers.ModelSerializer):
             for conf in obj.assigned_conferences.all():
                 history.append({'name': conf.name, 'date': conf.start_date.isoformat() if conf.start_date else None})
             if hasattr(obj, 'ticket_items'):
-                for item in obj.ticket_items.select_related('ticket__conference').all():
+                # Inventory lists supply joined ticket rows in a single prefetch.
+                # An empty prefetched list is valid; other callers use the old lookup.
+                items = getattr(obj, '_deployment_history_ticket_items', None)
+                if items is None:
+                    items = obj.ticket_items.select_related('ticket__conference').all()
+                for item in items:
                     history.append({'name': item.ticket.conference.name, 'date': item.ticket.created_at.isoformat()})
         except: pass
         return sorted(history, key=lambda x: (x['date'] or ''), reverse=True)
