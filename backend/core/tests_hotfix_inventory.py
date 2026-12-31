@@ -1,15 +1,18 @@
+from datetime import date, datetime, timezone
 from io import BytesIO
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from openpyxl import Workbook, load_workbook
 from rest_framework.test import APIClient
 
-from .models import Asset, Conference, SubrentalCompany, UserProfile
-from .serializers import SimpleAssetSerializer
+from .models import Asset, Conference, SubrentalCompany, SubrentalTicket, SubrentalTicketItem, UserProfile
+from .serializers import AssetSerializer, SimpleAssetSerializer
 
 
 class InventoryHotfixTests(TestCase):
@@ -215,3 +218,91 @@ class InventoryHotfixTests(TestCase):
             self.assertIn(expected, str(values))
             self.assertNotIn(excluded, str(values))
             self.assertNotIn('OTHER', str(values))
+
+
+class InventoryDeploymentHistoryPerformanceTests(TestCase):
+    """A populated inventory must fetch deployment ticket history in one batch."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(User.objects.create_user('deployment-history-reader'))
+        self.supplier = SubrentalCompany.objects.create(name='Synthetic supplier', inventory_mode='shared_warehouse')
+
+    def test_deployment_history_preserves_direct_and_ticket_entries(self):
+        asset = Asset.objects.create(sku='HISTORY', alias_name='History equipment', subrental_company=self.supplier)
+        other = Asset.objects.create(sku='OTHER', subrental_company=self.supplier)
+        empty = Asset.objects.create(sku='EMPTY')
+        direct = Conference.objects.create(name='Direct conference', start_date=date(2026, 1, 10))
+        undated = Conference.objects.create(name='Undated direct conference')
+        direct.assets.add(asset)
+        undated.assets.add(asset)
+        earlier = Conference.objects.create(name='Earlier supplier event', start_date=date(2026, 1, 15))
+        latest = Conference.objects.create(name='Latest supplier event', start_date=date(2026, 2, 1))
+        for event, when, equipment in [
+            (earlier, datetime(2026, 1, 5, 9, tzinfo=timezone.utc), asset),
+            (latest, datetime(2026, 2, 2, 9, tzinfo=timezone.utc), asset),
+            (latest, datetime(2026, 2, 3, 9, tzinfo=timezone.utc), other),
+        ]:
+            ticket = SubrentalTicket.objects.create(company=self.supplier, conference=event)
+            SubrentalTicket.objects.filter(pk=ticket.pk).update(created_at=when)
+            SubrentalTicketItem.objects.create(ticket=ticket, asset=equipment)
+
+        expected = [
+            {'name': latest.name, 'date': '2026-02-02T09:00:00+00:00'},
+            {'name': direct.name, 'date': '2026-01-10'},
+            {'name': earlier.name, 'date': '2026-01-05T09:00:00+00:00'},
+            {'name': undated.name, 'date': None},
+        ]
+        for params in [
+            {'all': 'true', 'include_containers': 'true'},
+            {'all': 'true', 'subrental_company_id': self.supplier.pk},
+            {'subrental_company_id': self.supplier.pk},
+            {'all': 'true', 'search': 'HISTORY'},
+        ]:
+            with self.subTest(params=params):
+                response = self.client.get('/api/assets/', params)
+                self.assertEqual(response.status_code, 200)
+                rows = response.data if isinstance(response.data, list) else response.data['results']
+                by_id = {row['id']: row for row in rows}
+                self.assertEqual(by_id[asset.pk]['deployment_history'], expected)
+                if other.pk in by_id:
+                    self.assertEqual(by_id[other.pk]['deployment_history'], [
+                        {'name': latest.name, 'date': '2026-02-03T09:00:00+00:00'}])
+                if empty.pk in by_id:
+                    self.assertEqual(by_id[empty.pk]['deployment_history'], [])
+
+        # Non-inventory callers still work without the optional batch prefetch.
+        unprefetched = Asset.objects.get(pk=asset.pk)
+        self.assertEqual(AssetSerializer(unprefetched).data['deployment_history'], expected)
+        detail = self.client.get(f'/api/assets/{asset.pk}/')
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data['deployment_history'], expected)
+
+    def test_ticket_history_query_budget_does_not_grow_with_inventory(self):
+        event = Conference.objects.create(name='Synthetic deployment')
+        ticket = SubrentalTicket.objects.create(company=self.supplier, conference=event)
+        Asset.objects.bulk_create([Asset(sku=f'HISTORY-{i:03}', subrental_company=self.supplier) for i in range(60)])
+        assets = list(Asset.objects.filter(subrental_company=self.supplier).order_by('pk'))
+        SubrentalTicketItem.objects.bulk_create([SubrentalTicketItem(ticket=ticket, asset=asset) for asset in assets[:5]])
+
+        cases = [
+            ({'all': 'true', 'include_containers': 'true'}, 60, 5),
+            ({'all': 'true', 'subrental_company_id': self.supplier.pk}, 60, 5),
+            ({'subrental_company_id': self.supplier.pk}, 50, 5),
+            ({'all': 'true', 'search': 'HISTORY-000'}, 1, 1),
+        ]
+        for params, expected_rows, expected_histories in cases:
+            with self.subTest(params=params):
+                with CaptureQueriesContext(connection) as queries:
+                    response = self.client.get('/api/assets/', params)
+                self.assertEqual(response.status_code, 200)
+                rows = response.data if isinstance(response.data, list) else response.data['results']
+                self.assertEqual(len(rows), expected_rows)
+                self.assertEqual(sum(bool(row['deployment_history']) for row in rows), expected_histories)
+                ticket_selects = [
+                    query['sql'] for query in queries.captured_queries
+                    if query['sql'].lstrip().upper().startswith('SELECT')
+                    and '"core_subrentalticketitem"' in query['sql']
+                ]
+                self.assertEqual(len(ticket_selects), 1,
+                                 f'Expected exactly one batched ticket history query, got {len(ticket_selects)}')
