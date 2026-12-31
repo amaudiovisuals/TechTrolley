@@ -7,6 +7,7 @@ import OfflineScanning from './components/OfflineScanning';
 import { downloadEventPdf, downloadPrivatePdf } from './state/privateDownloads';
 import { eventEditorData, eventMetadata, eventDraftKey, readEventDraft } from './state/eventDrafts';
 import { resolveScan } from './state/scanIdentity';
+import { decodeScanIndex } from './state/scanIndex';
 import { challanAssetIds } from './state/challanSelection';
 import { transferSelection } from './state/quantityTransfers';
 import { MovementOutbox, RejectedMovement } from './state/movementOutbox';
@@ -1097,11 +1098,11 @@ const App: React.FC = () => {
     if (!isLoggedIn || !user || hasPendingWork()) return;
     const requestId = ++scanFetchIdRef.current;
     const sessionToken = localStorage.getItem('token');
-    apiFetch(`${API_BASE}/api/assets/?all=true&include_containers=true`)
+    apiFetch(`${API_BASE}/api/assets/?all=true&include_containers=true&scan_index=compact-v1`)
       .then(async res => {
         if (!res.ok) return;
         const data = await res.json();
-        const results: any[] = Array.isArray(data) ? data : (data.results ?? []);
+        const results = decodeScanIndex(data);
         const mappedResults: Asset[] = results.map((asset: any) => ({
           ...asset,
           id: asset.id.toString(),

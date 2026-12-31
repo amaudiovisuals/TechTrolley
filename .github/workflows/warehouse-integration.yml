@@ -63,6 +63,7 @@ jobs:
           node scripts/testing/frontend_step6b.cjs
           node scripts/testing/frontend_program_deliveries.cjs
           node scripts/testing/frontend_challan_selection.cjs
+          node scripts/testing/frontend_scan_index.cjs
           node scripts/testing/frontend_quantity_transfers.cjs
       - name: Typecheck and build exact reviewed frontend
         id: build
