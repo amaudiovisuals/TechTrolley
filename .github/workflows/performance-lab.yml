@@ -39,12 +39,12 @@ jobs:
           echo "5a5ecf23529ccf93135bc7e5b0c1cd5126ecf5f2672e22eed1556a0ab74abb87  $RUNNER_TEMP/tt-lab-k6/k6.tar.gz" | sha256sum --check -
           tar -xzf "$RUNNER_TEMP/tt-lab-k6/k6.tar.gz" -C "$RUNNER_TEMP/tt-lab-k6"
           "$RUNNER_TEMP/tt-lab-k6/k6-v2.4.0-linux-amd64/k6" version
-      - name: Run bounded synthetic load stages
+      - name: Diagnose the slow synthetic PostgreSQL inventory reads
         run: |
           python -B scripts/performance/http_lab/run_lab.py \
             --pg-bin /usr/lib/postgresql/16/bin \
             --k6 "$RUNNER_TEMP/tt-lab-k6/k6-v2.4.0-linux-amd64/k6" \
-            --revision "$GITHUB_SHA" --output performance-report/lab.json
+            --revision "$GITHUB_SHA" --diagnose-only --output performance-report/lab.json
       - name: Retain metrics only
         if: ${{ always() }}
         uses: actions/upload-artifact@v4

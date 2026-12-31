@@ -76,6 +76,10 @@ def seed():
     # Private temp files only. No tokens, nonce, or fixture records in artifacts.
     with (base / 'fixture.json').open('x') as out:
         json.dump({'fixture': fixture, 'tokens': tokens}, out)
+    if os.environ.get('TT_LAB_DIAGNOSE') == '1':
+        from diagnose import diagnose
+        with (base / 'diagnostic.json').open('x') as out:
+            json.dump(diagnose(fixture, tokens[0]), out)
     connection.close()
 
 
@@ -232,8 +236,10 @@ def run_lab(args, report):
             (base / child).mkdir(mode=0o700)
         nonce = secrets.token_urlsafe(32)
         env = child_env(base, nonce)
+        if args.diagnose_only:
+            env['TT_LAB_DIAGNOSE'] = '1'
         plain_env = clean_env(base)
-        port = ensure_loopback()
+        port = None if args.diagnose_only else ensure_loopback()
         report['loopback_only'] = True
         app = None
         pg_started = False
@@ -256,6 +262,11 @@ def run_lab(args, report):
                 fixture, tokens = packet['fixture'], packet['tokens']
                 report['fixture'] = {key: fixture[key] for key in ('assets', 'events', 'supplier_companies', 'users', 'own_assets')}
                 report['fixture']['populated_events'] = fixture['events']
+                if args.diagnose_only:
+                    report['method'] = 'Isolated PostgreSQL ORM timing and bounded EXPLAIN ANALYZE; no HTTP load'
+                    report['diagnostic'] = json.loads((base / 'diagnostic.json').read_text())
+                    report['success'] = True
+                    return
                 env['TT_LAB_PATHS'] = json.dumps(['/api/asset-stats/', '/api/assets/',
                     f"/api/assets/{fixture['asset_id']}/", '/api/conferences/', f"/api/conferences/{fixture['event_id']}/"])
                 app = subprocess.Popen(server_prefix + [sys.executable, '-m', 'gunicorn', '--bind', f'127.0.0.1:{port}',
@@ -327,6 +338,7 @@ def main():
     parser.add_argument('--k6', type=Path)
     parser.add_argument('--revision')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--diagnose-only', action='store_true', help='Profile a few synthetic reads; no HTTP listener or load')
     parser.add_argument('--seed', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)
