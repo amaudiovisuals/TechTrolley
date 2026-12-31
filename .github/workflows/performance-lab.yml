@@ -1,0 +1,55 @@
+name: One-shot private PostgreSQL HTTP performance lab
+on:
+  push:
+    branches: [codex/performance-http-lab-20261231]
+    paths:
+      - '.github/workflows/performance-lab.yml'
+      - 'scripts/performance/http_lab/**'
+permissions:
+  contents: read
+concurrency:
+  group: private-http-performance-lab
+  cancel-in-progress: true
+jobs:
+  laboratory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install exact backend runtime
+        run: python -m pip install --require-hashes -r backend/requirements.lock
+      - name: Verify safety guards
+        run: python -B scripts/performance/http_lab/test_guards.py
+      - name: Verify private PostgreSQL 16 binaries
+        run: |
+          test -x /usr/lib/postgresql/16/bin/initdb || { sudo apt-get update && sudo apt-get install -y postgresql-16; }
+          /usr/lib/postgresql/16/bin/postgres --version
+      - name: Fetch verified k6 Linux release
+        run: |
+          test "$(uname -m)" = x86_64
+          mkdir -m 700 "$RUNNER_TEMP/tt-lab-k6"
+          curl --fail --silent --show-error --location --retry 2 --max-time 90 \
+            https://github.com/grafana/k6/releases/download/v2.4.0/k6-v2.4.0-linux-amd64.tar.gz \
+            --output "$RUNNER_TEMP/tt-lab-k6/k6.tar.gz"
+          echo "5a5ecf23529ccf93135bc7e5b0c1cd5126ecf5f2672e22eed1556a0ab74abb87  $RUNNER_TEMP/tt-lab-k6/k6.tar.gz" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/tt-lab-k6/k6.tar.gz" -C "$RUNNER_TEMP/tt-lab-k6"
+          "$RUNNER_TEMP/tt-lab-k6/k6-v2.4.0-linux-amd64/k6" version
+      - name: Run bounded synthetic load stages
+        run: |
+          python -B scripts/performance/http_lab/run_lab.py \
+            --pg-bin /usr/lib/postgresql/16/bin \
+            --k6 "$RUNNER_TEMP/tt-lab-k6/k6-v2.4.0-linux-amd64/k6" \
+            --revision "$GITHUB_SHA" --output performance-report/lab.json
+      - name: Retain metrics only
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: private-http-lab-${{ github.run_id }}-${{ github.run_attempt }}
+          path: performance-report/lab.json
+          if-no-files-found: warn
+          retention-days: 7
