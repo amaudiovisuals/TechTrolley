@@ -48,6 +48,7 @@ jobs:
         run: |
           node scripts/testing/frontend_step4b.cjs
           node scripts/testing/frontend_challan_selection.cjs
+          node scripts/testing/frontend_scan_index.cjs
       - name: Frontend typecheck
         id: typecheck
         working-directory: frontend

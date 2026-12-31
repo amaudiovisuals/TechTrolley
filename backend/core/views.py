@@ -187,6 +187,9 @@ def asset_list(request):
 
         if request.GET.get('all') == 'true':
             serializer = AssetSerializer(assets, many=True)
+            if request.query_params.get('include_containers') == 'true' and request.query_params.get('scan_index') == 'compact-v1':
+                from .scan_index import pack_scan_index
+                return Response(pack_scan_index(serializer.data))
             return Response(serializer.data)
 
         paginator = PageNumberPagination()

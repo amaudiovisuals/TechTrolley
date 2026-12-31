@@ -124,6 +124,11 @@ class LedCaseTests(SnapshotTestCase):
         normal = self.client.get('/api/assets/').data['results']; self.assertNotIn(self.box.pk, [a['id'] for a in normal])
         stock = self.client.get('/api/assets/?all=true').data; self.assertNotIn(self.box.pk, [a['id'] for a in stock])
         index = self.client.get('/api/assets/?all=true&include_containers=true').data; self.assertIn(self.box.pk, [a['id'] for a in index])
+        packed = self.client.get('/api/assets/?all=true&include_containers=true&scan_index=compact-v1').json()
+        self.assertEqual(packed['format'], 'tt-scan-index-v1')
+        self.assertEqual(packed['count'], len(index))
+        self.assertEqual([dict(zip(packed['shapes'][row[0]], row[1:])) for row in packed['rows']],
+                         self.client.get('/api/assets/?all=true&include_containers=true').json())
         self.assertEqual(self.client.get('/api/asset-stats/').data['total'], 7)
         offline = self.client.get(f'/api/conferences/{self.event.pk}/offline-package/').data
         self.assertNotIn(self.box.pk, [a['id'] for a in offline['assets']])

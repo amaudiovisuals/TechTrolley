@@ -306,3 +306,65 @@ class InventoryDeploymentHistoryPerformanceTests(TestCase):
                 ]
                 self.assertEqual(len(ticket_selects), 1,
                                  f'Expected exactly one batched ticket history query, got {len(ticket_selects)}')
+
+
+class CompactScanIndexTests(TestCase):
+    path = '/api/assets/?all=true&include_containers=true'
+    compact_path = path + '&scan_index=compact-v1'
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(User.objects.create_user('compact-scan-reader'))
+
+    def unpack(self, payload):
+        self.assertEqual(payload['format'], 'tt-scan-index-v1')
+        self.assertEqual(payload['count'], len(payload['rows']))
+        decoded = []
+        for shape, *values in payload['rows']:
+            keys = payload['shapes'][shape]
+            self.assertEqual(len(keys), len(values))
+            decoded.append(dict(zip(keys, values)))
+        return decoded
+
+    def test_compact_roundtrip_keeps_all_fields_and_ownership(self):
+        supplier = SubrentalCompany.objects.create(name='Synthetic owner', inventory_mode='shared_warehouse')
+        parent = Asset.objects.create(sku='KIT', alias_name='A kit', qr_code='KIT-QR', barcode='KIT-BAR')
+        child = Asset.objects.create(sku='CHILD', alias_name='B component', parent_asset=parent, serial_number='SERIAL')
+        stock = Asset.objects.create(sku='SUPPLIER', alias_name='C supplier', subrental_company=supplier,
+                                     quantity=4, item_price='14.25')
+        event = Conference.objects.create(name='Synthetic deployment', start_date=date(2026, 1, 10))
+        event.assets.add(child)
+        ticket = SubrentalTicket.objects.create(company=supplier, conference=event)
+        SubrentalTicketItem.objects.create(ticket=ticket, asset=stock)
+        Asset.objects.create(sku='UNATTACHED-TEMP', is_temporary=True)
+        for suffix in ['', f'&subrental_company_id={supplier.pk}', '&search=CHILD']:
+            with self.subTest(suffix=suffix):
+                original = self.client.get(self.path + suffix)
+                compact = self.client.get(self.compact_path + suffix)
+                self.assertEqual(original.status_code, 200)
+                self.assertEqual(compact.status_code, 200)
+                self.assertEqual(self.unpack(compact.json()), original.json())
+        by_id = {a['id']: a for a in self.unpack(self.client.get(self.compact_path).json())}
+        self.assertEqual(set(by_id), {parent.pk, child.pk, stock.pk})
+        self.assertEqual(by_id[parent.pk]['sub_assets'][0]['id'], child.pk)
+        self.assertTrue(by_id[stock.pk]['deployment_history'])
+
+    def test_compact_size_and_queries(self):
+        Asset.objects.bulk_create([Asset(sku=f'SCAN-{i:03}', alias_name=f'Asset {i:03}') for i in range(100)])
+        with CaptureQueriesContext(connection) as normal_queries:
+            normal = self.client.get(self.path)
+        with CaptureQueriesContext(connection) as compact_queries:
+            compact = self.client.get(self.compact_path)
+        self.assertEqual(compact.status_code, 200)
+        self.assertEqual(self.unpack(compact.json()), normal.json())
+        self.assertEqual(len(normal_queries), len(compact_queries))
+        self.assertLess(len(compact.content), len(normal.content) * 0.6)
+
+    def test_empty_legacy_and_permission_contracts(self):
+        self.assertEqual(self.client.get(self.path).json(), [])
+        self.assertEqual(self.unpack(self.client.get(self.compact_path).json()), [])
+        self.assertEqual(self.client.get(self.path + '&scan_index=unknown').json(), [])
+        self.assertEqual(self.client.get('/api/assets/?all=true&scan_index=compact-v1').json(), [])
+        self.assertEqual(self.client.get('/api/assets/?scan_index=compact-v1').json()['results'], [])
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.get(self.compact_path).status_code, 401)
