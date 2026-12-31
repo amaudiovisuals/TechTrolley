@@ -1,46 +1,62 @@
 name: Review shared warehouse integration
 on:
   push:
-    branches: [codex/shared-warehouse-integration]
+    branches: [main, codex/shared-warehouse-integration]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '30 20 * * *'
 permissions:
   contents: read
 concurrency:
   group: warehouse-integration-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   validate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        id: checkout
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
+        id: python
         with:
           python-version: '3.12'
+      - name: Check QA report writer
+        id: report_test
+        run: python -B -m unittest discover -s scripts/testing -p test_qa_report.py
       - name: Install exact hash-checked backend runtime
+        id: backend_deps
         run: python -m pip install --require-hashes -r backend/requirements.lock
       - name: Check source dependency contracts
+        id: dependency_check
         run: python -B scripts/testing/check_dependencies.py --installed
       - name: Check merged schema and all disposable SQLite contracts
+        id: sqlite
         run: |
           python -B scripts/testing/run_backend_tests.py --check-schema
           python -B scripts/testing/run_backend_tests.py
       - name: Prepare private PostgreSQL test binaries
+        id: postgres_setup
         run: |
           test -x /usr/lib/postgresql/16/bin/initdb || { sudo apt-get update && sudo apt-get install -y postgresql-16; }
       - name: Rehearse production delivery-schema upgrade and all PostgreSQL contracts
+        id: postgres
         run: python -B scripts/testing/run_postgres_tests.py --pg-bin /usr/lib/postgresql/16/bin --baseline production_0054 --mode all
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install exact frontend lock without lifecycle scripts
+        id: frontend_deps
         run: npm ci --ignore-scripts
         working-directory: frontend
       - name: Check quantity, consumable and owner helpers
+        id: helpers
         run: |
           node scripts/testing/frontend_step4b.cjs
           node scripts/testing/frontend_step4b2.cjs
@@ -49,14 +65,17 @@ jobs:
           node scripts/testing/frontend_challan_selection.cjs
           node scripts/testing/frontend_quantity_transfers.cjs
       - name: Typecheck and build exact reviewed frontend
+        id: build
         working-directory: frontend
         run: |
           npm run typecheck
           npm run build
       - name: Install the locked browser test engine
+        id: playwright
         working-directory: frontend
         run: npx --no-install playwright install --with-deps chromium
       - name: Exercise shared stock scans, saved supplier papers and recovery
+        id: browser
         env:
           TT_TEST_PYTHON: python
         run: |
@@ -71,8 +90,42 @@ jobs:
           node scripts/testing/browser_step6b.cjs
           node scripts/testing/browser_worker_step3.cjs
       - uses: actions/upload-artifact@v4
+        id: frontend_artifact
         with:
           name: warehouse-review-frontend-${{ github.sha }}
           path: frontend/dist
           if-no-files-found: error
           retention-days: 7
+
+      - name: Record QA outcomes
+        id: qa_report
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        env:
+          QA_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          QA_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          QA_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 -B scripts/testing/write_qa_report.py --suite regression --out qa-report \
+            --check 'Checkout=${{ steps.checkout.outcome }}' \
+            --check 'Python setup=${{ steps.python.outcome }}' \
+            --check 'Report writer tests=${{ steps.report_test.outcome }}' \
+            --check 'Backend dependencies=${{ steps.backend_deps.outcome }}' \
+            --check 'Dependency contracts=${{ steps.dependency_check.outcome }}' \
+            --check 'Schema and SQLite regression=${{ steps.sqlite.outcome }}' \
+            --check 'PostgreSQL setup=${{ steps.postgres_setup.outcome }}' \
+            --check 'Private PostgreSQL regression=${{ steps.postgres.outcome }}' \
+            --check 'Node setup=${{ steps.node.outcome }}' \
+            --check 'Frontend dependencies=${{ steps.frontend_deps.outcome }}' \
+            --check 'Frontend helpers=${{ steps.helpers.outcome }}' \
+            --check 'Typecheck and build=${{ steps.build.outcome }}' \
+            --check 'Playwright setup=${{ steps.playwright.outcome }}' \
+            --check 'Selected browser regression=${{ steps.browser.outcome }}' \
+            --check 'Frontend review artifact=${{ steps.frontend_artifact.outcome }}'
+      - name: Retain QA report
+        if: ${{ always() && (steps.qa_report.outcome == 'success' || steps.qa_report.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-regression-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qa-report/
+          if-no-files-found: error
+          retention-days: 14
