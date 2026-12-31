@@ -13,10 +13,12 @@ def venue_origin(event):
             'conference_id': event.pk}
 
 
-def event_origins(event):
+def event_origins(event, *, physical_arrivals=None, quantity_allocations=None, quantity_arrivals=None):
     """Latest accepted arrival for each physical item, including repeated transfers."""
     latest = {}
-    for row in PhysicalMovement.objects.filter(conference=event, action__in=['dispatch', 'transfer_in']).order_by('created_at', 'pk'):
+    if physical_arrivals is None:
+        physical_arrivals = PhysicalMovement.objects.filter(conference=event, action__in=['dispatch', 'transfer_in']).order_by('created_at', 'pk')
+    for row in physical_arrivals:
         latest[row.asset_id] = row.snapshot.get('dispatch_origin')
     # Older transfer logs have operator-entered addresses, not verified origins.
     # Keep those records intact; do not infer a new address from a mutable event.
@@ -36,8 +38,11 @@ def event_origins(event):
     result = list(groups.values())
     # Keep bulk arrivals in movement order, even if a venue appears more than
     # once. Delivery snapshots allocate fungible units in this recorded order.
-    for allocation in event.quantity_allocations.order_by('asset_id'):
-        arrivals=list(allocation.movements.filter(action__in=['dispatch','transfer_in']).order_by('created_at','pk'))
+    if quantity_allocations is None:
+        quantity_allocations = event.quantity_allocations.order_by('asset_id')
+    for allocation in quantity_allocations:
+        arrivals = (quantity_arrivals[allocation.pk] if quantity_arrivals is not None else
+                    list(allocation.movements.filter(action__in=['dispatch','transfer_in']).order_by('created_at','pk')))
         missing=max(0,allocation.dispatched_total-sum(row.quantity for row in arrivals))
         batches=([(None,missing,{})] if missing else [])+[(row.pk,row.quantity,row.context) for row in arrivals]
         for movement_id,amount,context in batches:

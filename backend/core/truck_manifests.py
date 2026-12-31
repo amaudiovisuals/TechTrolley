@@ -19,10 +19,12 @@ from .challan_documents import document_data, capture_saved_header, allocate_num
 from .challan_lock import challans_locked, require_challan_edit
 
 
-def manifest_data(manifest):
+def manifest_data(manifest, *, entries=None):
+    if entries is None:
+        entries = manifest.entries.order_by('truck_id', 'master_line_id')
     return {'master_document_id': str(manifest.master_id), 'entries': [
         {'master_line_id': str(row.master_line_id), 'truck_id': row.truck_id, 'quantity': row.quantity,
-         'document_line_id': str(row.document_line_id)} for row in manifest.entries.order_by('truck_id', 'master_line_id')]}
+         'document_line_id': str(row.document_line_id)} for row in entries]}
 
 
 def normalize(payload):

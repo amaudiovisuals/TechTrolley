@@ -35,11 +35,9 @@ def document_input(data):
 @permission_classes([WarehouseWriteAuthenticatedRead])
 def conference_list(request):
     if request.method == 'GET':
-        conferences = Conference.objects.prefetch_related(
-            'assets', 'crosscheck_assets', 'challan_assets', 'requirements', 'assigned_employees',
-            'truck_challans', 'truck_challans__assets', 'challan_documents__lines'
-        ).order_by('-start_date')
-        serializer = ConferenceSerializer(conferences, many=True)
+        from .conference_list_read import load_conference_list
+        conferences, assets_by_id = load_conference_list()
+        serializer = ConferenceSerializer(conferences, many=True, context={'conference_list_assets': assets_by_id})
         return Response(serializer.data)
     elif request.method == 'POST':
         try:

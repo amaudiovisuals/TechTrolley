@@ -340,34 +340,53 @@ class ConferenceSerializer(serializers.ModelSerializer):
         data['challan_lock_on'] = deadline.isoformat() if deadline else None
         data['challans_locked'] = challans_locked(instance)
         from .quantity_commands import allocation_data
-        data['quantity_allocations'] = {str(a.asset_id): allocation_data(a) for a in instance.quantity_allocations.all()}
-        data['quantity_assets_details'] = SimpleAssetSerializer(Asset.objects.filter(
-            pk__in=data['quantity_allocations']).select_related('subrental_company').order_by('pk'), many=True).data
         from .consumable_commands import allocation_data as consumable_data
-        data['consumable_ledger'] = {str(a.asset_id): consumable_data(a) for a in instance.consumable_allocations.all()}
-        consumable_ids = set(data['consumable_ledger'])
-        if isinstance(instance.consumable_data, dict):
-            consumable_ids.update(instance.consumable_data)
-        data['consumable_assets_details'] = SimpleAssetSerializer(Asset.objects.filter(
-            pk__in=[int(key) for key in consumable_ids if str(key).isdigit()]).select_related('subrental_company').order_by('pk'), many=True).data
-        data['challan_documents'] = [document_data(document) for document in instance.challan_documents.all()]
+        from .conference_list_read import consumable_asset_ids
         from .dispatch_origins import event_origins
-        data['dispatch_origins'] = event_origins(instance)
         from .models import TruckManifest
         from .truck_manifests import manifest_data
-        manifest = TruckManifest.objects.filter(conference=instance).first()
-        data['truck_manifest'] = manifest_data(manifest) if manifest else None
-        data['challan_assets_details'] = SimpleAssetSerializer(instance.challan_assets.select_related('subrental_company'), many=True).data
+
+        assets_by_id = self.context.get('conference_list_assets')
+        batched = assets_by_id is not None
+        quantities = instance._list_quantities if batched else instance.quantity_allocations.all()
+        consumables = instance._list_consumables if batched else instance.consumable_allocations.all()
+        data['quantity_allocations'] = {str(a.asset_id): allocation_data(a) for a in quantities}
+        data['consumable_ledger'] = {str(a.asset_id): consumable_data(a) for a in consumables}
+        quantity_ids = {int(key) for key in data['quantity_allocations']}
+        consumable_ids = consumable_asset_ids(instance, data['consumable_ledger'])
+
+        def allocation_assets(ids):
+            if batched:
+                return [assets_by_id[pk] for pk in sorted(ids) if pk in assets_by_id]
+            return Asset.objects.filter(pk__in=ids).select_related('subrental_company').order_by('pk')
+
+        data['quantity_assets_details'] = SimpleAssetSerializer(allocation_assets(quantity_ids), many=True).data
+        data['consumable_assets_details'] = SimpleAssetSerializer(allocation_assets(consumable_ids), many=True).data
+        data['challan_documents'] = [document_data(document) for document in instance.challan_documents.all()]
+        if batched:
+            data['dispatch_origins'] = event_origins(instance, physical_arrivals=instance._list_physical_arrivals,
+                quantity_allocations=quantities, quantity_arrivals={a.pk: a._list_arrivals for a in quantities})
+            manifest = getattr(instance, 'truck_manifest', None)
+            data['truck_manifest'] = manifest_data(manifest, entries=manifest._list_entries) if manifest else None
+            challan_assets = instance.challan_assets.all()
+            trucks = instance.truck_challans.all()
+        else:
+            data['dispatch_origins'] = event_origins(instance)
+            manifest = TruckManifest.objects.filter(conference=instance).first()
+            data['truck_manifest'] = manifest_data(manifest) if manifest else None
+            challan_assets = instance.challan_assets.select_related('subrental_company')
+            trucks = instance.truck_challans.all().order_by('truck_number')
+        data['challan_assets_details'] = SimpleAssetSerializer(challan_assets, many=True).data
         data['truck_challans_data'] = [{
             'id': truck.pk, 'conference': instance.pk, 'truck_number': truck.truck_number,
             'label': truck.label or f'Truck {truck.truck_number}',
             'vehicle_number': truck.vehicle_number or '', 'driver_phone': truck.driver_phone or '',
             'challan_number': truck.challan_number or '',
-            'assets': list(truck.assets.values_list('pk', flat=True)),
+            'assets': [asset.pk for asset in truck.assets.all()] if batched else list(truck.assets.values_list('pk', flat=True)),
             'asset_quantities': truck.asset_quantities or {},
-            'assets_details': SimpleAssetSerializer(truck.assets.select_related('subrental_company'), many=True).data,
+            'assets_details': SimpleAssetSerializer(truck.assets.all() if batched else truck.assets.select_related('subrental_company'), many=True).data,
             'created_at': truck.created_at.isoformat() if truck.created_at else '',
-        } for truck in instance.truck_challans.all().order_by('truck_number')]
+        } for truck in trucks]
         return data
 
     @transaction.atomic

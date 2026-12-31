@@ -350,3 +350,138 @@ class CustodyRegressionTests(TestCase):
         self.live.crosscheck_assets.remove(self.asset)
         self.assertLocation(None)
         self.assertTrue(self.live.challan_assets.filter(pk=self.asset.pk).exists())
+
+
+class ConferenceListPerformanceTests(TestCase):
+    """List responses must preserve all event fields without per-event reads."""
+
+    def setUp(self):
+        from uuid import uuid4
+        from .models import LedCaseConversion, LedCasePanel
+
+        self.client = APIClient()
+        self.user = User.objects.create_user('conference-list-reader')
+        self.client.force_authenticate(self.user)
+        self.owner = SubrentalCompany.objects.create(name='Synthetic supplier', inventory_mode='shared_warehouse')
+        self.physical = Asset.objects.create(sku='PHYSICAL', item_price='100.00')
+        self.bulk = Asset.objects.create(sku='BULK', quantity=30, subrental_company=self.owner)
+        self.consumable = Asset.objects.create(sku='CONSUMABLE', type='Consumables', quantity=100)
+        self.legacy = Asset.objects.create(sku='LEGACY', type='Consumables', quantity=100)
+        source = Asset.objects.create(sku='LED-BOX', stock_kind='led_case', item_price='100.03')
+        self.panel = Asset.objects.create(sku='LED-PANEL', stock_kind='led_panel', item_price='16.67')
+        case = LedCaseConversion.objects.create(source_asset=source, request_id=uuid4(), request_hash='a'*64,
+            actor=self.user, actor_label='Synthetic', reason='Synthetic', original_snapshot={}, review_hash='b'*64)
+        LedCasePanel.objects.create(case=case, asset=self.panel, slot=1)
+        self.employee = Employee.objects.create(name='Synthetic technician', employee_id='CONF-TECH',
+                                               email='conf-tech@example.test', phone='N/A')
+
+    def populated_event(self, index):
+        from datetime import date, timedelta
+        from uuid import uuid4
+        from .models import (ChallanDocument, ChallanLine, ConsumableAllocation,
+                             MovementReceipt, PhysicalMovement, QuantityAllocation,
+                             QuantityMovement, TruckManifest, TruckManifestEntry)
+
+        event = Conference.objects.create(name=f'Conference {index}', start_date=date(2026, 1, 1) + timedelta(days=index),
+            end_date=date(2026, 1, 2) + timedelta(days=index), consumable_data={
+                str(self.legacy.pk): {'requested': 2}, '99999999': {'requested': 1}, 'legacy': {}},
+            transfer_log=[{'direction': 'incoming', 'transferred_asset_ids': [self.panel.pk],
+                           'dispatch_origin': {'kind': 'venue', 'name': 'Legacy venue', 'address': 'Legacy address', 'conference_id': None}}])
+        event.requirements.add(self.physical, self.panel)
+        event.staged_assets.add(self.physical)
+        event.challan_assets.add(self.physical, self.panel, self.bulk)
+        event.assigned_employees.add(self.employee)
+        truck2 = TruckChallan.objects.create(conference=event, truck_number=2, asset_quantities={str(self.bulk.pk): 2})
+        truck1 = TruckChallan.objects.create(conference=event, truck_number=1, label='First')
+        truck1.assets.add(self.panel, self.physical)
+        truck2.assets.add(self.bulk)
+        allocation = QuantityAllocation.objects.create(conference=event, asset=self.bulk, dispatched=5, dispatched_total=5)
+        ConsumableAllocation.objects.create(conference=event, asset=self.consumable, requested=3, state='dispatched')
+        origin = {'kind': 'warehouse', 'name': 'Warehouse', 'address': 'Warehouse address', 'conference_id': None}
+        venue = {'kind': 'venue', 'name': 'Transfer venue', 'address': 'Recorded address', 'conference_id': None}
+        for action, location, quantity in [('dispatch', origin, 2), ('transfer_in', venue, 1), ('return', origin, 1)]:
+            receipt = MovementReceipt.objects.create(actor=self.user, request_id=uuid4(), payload_hash='c'*64)
+            PhysicalMovement.objects.create(conference=event, asset=self.physical, receipt=receipt,
+                                            action=action, snapshot={'dispatch_origin': location})
+            QuantityMovement.objects.create(allocation=allocation, receipt=receipt, action=action,
+                                            quantity=quantity, before={}, after={}, context={'dispatch_origin': location})
+        master = ChallanDocument.objects.create(conference=event, scope='master', number=f'M-{index}', header={'frozen': True})
+        line = ChallanLine.objects.create(document=master, asset=self.bulk, source_kind='supplier', supplier=self.owner,
+                                          snapshot={'name': 'Frozen bulk'}, quantity=5, unit_value='2.50', position=1)
+        manifest = TruckManifest.objects.create(conference=event, master=master)
+        TruckManifestEntry.objects.create(manifest=manifest, master_line=line, truck=truck2, quantity=2)
+        TruckManifestEntry.objects.create(manifest=manifest, master_line=line, truck=truck1, quantity=3)
+        return event
+
+    def test_full_list_matches_uncached_serializer_and_keeps_read_contract(self):
+        import json
+        from datetime import date
+        from rest_framework.renderers import JSONRenderer
+        from .serializers import ConferenceSerializer
+
+        rich = self.populated_event(2)
+        empty = Conference.objects.create(name='Empty audit', is_audit=True, start_date=date(2026, 1, 1))
+        expected = json.loads(JSONRenderer().render(ConferenceSerializer(
+            Conference.objects.order_by('-start_date'), many=True).data))
+        response = self.client.get('/api/conferences/')
+        self.assertEqual(response.status_code, 200)
+        # SQL does not define an order for these ordinary many-to-many sets.
+        # Keep the ordered truck, document, manifest and dispatch history checks
+        # exact while comparing membership sets independent of the DB planner.
+        def canonical_events(events):
+            for event in events:
+                for field in ('assets', 'requirements', 'crosscheck_assets', 'staged_assets', 'challan_assets', 'assigned_employees'):
+                    event[field].sort()
+                event['challan_assets_details'].sort(key=lambda asset: asset['id'])
+                for truck in event['truck_challans_data']:
+                    truck['assets'].sort()
+                    truck['assets_details'].sort(key=lambda asset: asset['id'])
+            return events
+
+        self.assertEqual(canonical_events(response.json()), canonical_events(expected))
+        by_id = {event['id']: event for event in response.json()}
+        result = by_id[rich.pk]
+        self.assertEqual(result['dispatch_origins'][0]['address'], 'Recorded address')
+        self.assertEqual(result['dispatch_origins'][1]['address'], 'Legacy address')
+        self.assertEqual([o['asset_quantities'][str(self.bulk.pk)] for o in result['dispatch_origins'][2:]], [2, 2, 1])
+        self.assertEqual([row['truck_number'] for row in result['truck_challans_data']], [1, 2])
+        self.assertEqual({row['id'] for row in result['consumable_assets_details']}, {self.legacy.pk, self.consumable.pk})
+        self.assertEqual([row['quantity'] for row in result['truck_manifest']['entries']], [2, 3])
+        self.assertEqual(by_id[empty.pk]['truck_manifest'], None)
+        self.assertEqual(by_id[empty.pk]['dispatch_origins'], [])
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.get('/api/conferences/').status_code, 401)
+
+    def test_populated_conference_queries_do_not_grow_per_event(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self.populated_event(1)
+        with CaptureQueriesContext(connection) as small:
+            self.assertEqual(self.client.get('/api/conferences/').status_code, 200)
+        for index in range(2, 13):
+            self.populated_event(index)
+        with CaptureQueriesContext(connection) as large:
+            response = self.client.get('/api/conferences/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()), 12)
+        self.assertLessEqual(len(large), len(small) + 1, f'Queries: one event={len(small)}, twelve={len(large)}')
+        self.assertLessEqual(len(large), 25)
+
+    def test_batched_reads_do_not_reuse_old_snapshots_after_changes(self):
+        from .models import ChallanDocument, QuantityAllocation, TruckManifestEntry
+
+        event = self.populated_event(1)
+        before = self.client.get('/api/conferences/').json()[0]
+        self.assertEqual(before['quantity_allocations'][str(self.bulk.pk)]['dispatched'], 5)
+        QuantityAllocation.objects.filter(conference=event, asset=self.bulk).update(dispatched=4)
+        ChallanDocument.objects.filter(conference=event).update(header={'frozen': 'new revision'}, revision=1)
+        TruckManifestEntry.objects.filter(manifest__conference=event, truck__truck_number=1).update(quantity=2)
+        self.owner.name = 'Updated synthetic owner'
+        self.owner.save()
+        after = self.client.get('/api/conferences/').json()[0]
+        self.assertEqual(after['quantity_allocations'][str(self.bulk.pk)]['dispatched'], 4)
+        self.assertEqual(after['challan_documents'][0]['header'], {'frozen': 'new revision'})
+        self.assertEqual(after['challan_documents'][0]['revision'], 1)
+        self.assertEqual([row['quantity'] for row in after['truck_manifest']['entries']], [2, 2])
+        self.assertEqual(after['quantity_assets_details'][0]['subrental_company_name'], self.owner.name)
