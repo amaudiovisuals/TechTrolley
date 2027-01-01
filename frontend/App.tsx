@@ -1091,16 +1091,29 @@ const App: React.FC = () => {
       .catch(err => console.error("Failed to fetch aliases:", err));
   };
 
-  // Build the complete scan-index (all assets) silently into a ref.
-  // Does NOT call setAssets — zero UI re-renders.
+  // Build the complete scan index. On initial load the same response also
+  // supplies ordinary inventory, excluding protected container records.
+  // Periodic scan refreshes remain ref-only.
   const scanFetchIdRef = useRef(0);
-  const fetchAllAssetsForScan = () => {
-    if (!isLoggedIn || !user || hasPendingWork()) return;
+  const fetchAllAssetsForScan = (seedInventory = false) => {
+    if (!isLoggedIn || !user) return;
+    if (hasPendingWork()) {
+      if (seedInventory) void fetchAssets();
+      return;
+    }
     const requestId = ++scanFetchIdRef.current;
+    const inventoryRequestId = seedInventory ? ++searchRequestIdRef.current : null;
     const sessionToken = localStorage.getItem('token');
+    const canSeedInventory = () => inventoryRequestId !== null &&
+      inventoryRequestId === searchRequestIdRef.current &&
+      requestId === scanFetchIdRef.current &&
+      sessionToken === localStorage.getItem('token');
+    const fallback = () => {
+      if (canSeedInventory()) void fetchAssets();
+    };
     apiFetch(`${API_BASE}/api/assets/?all=true&include_containers=true&scan_index=compact-v1`)
       .then(async res => {
-        if (!res.ok) return;
+        if (!res.ok) { fallback(); return; }
         const data = await res.json();
         const results = decodeScanIndex(data);
         const mappedResults: Asset[] = results.map((asset: any) => ({
@@ -1136,27 +1149,31 @@ const App: React.FC = () => {
         }));
 
         if (requestId !== scanFetchIdRef.current || sessionToken !== localStorage.getItem('token')) return;
-        registerKnownAssets(mappedResults);
-
         knownAssetsMapRef.current = new Map(mappedResults.map(asset => [String(asset.id), asset]));
         allAssetsRef.current = mappedResults;
+        if (canSeedInventory()) {
+          setAssets(mappedResults.filter(asset => asset.stock_kind !== 'led_case'));
+          setIsBackgroundSyncing(false);
+        }
 
       })
-      .catch(err => console.error('Scan index refresh failed:', err));
+      .catch(err => {
+        console.error('Scan index refresh failed:', err);
+        fallback();
+      });
   };
 
   // Fetch data on load
   React.useEffect(() => {
     if (!isLoggedIn || !user) return;
-    fetchAssets();
-    fetchAllAssetsForScan(); // Build complete scan-index on mount
+    fetchAllAssetsForScan(true); // One complete initial inventory/scan request
     fetchDashboardStats();
     fetchAliases();
     fetchEmployees();
     fetchSubrentalCompanies();
 
     // Refresh scan-index every 2 minutes silently in background
-    const scanRefreshInterval = setInterval(fetchAllAssetsForScan, 120000);
+    const scanRefreshInterval = setInterval(() => fetchAllAssetsForScan(), 120000);
     return () => clearInterval(scanRefreshInterval);
   }, [isLoggedIn, user?.user_id]);
 
@@ -1338,11 +1355,15 @@ const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  // Trigger server-side fetch whenever debounced query settles
+  // Search changes use the server's existing search semantics. The initial
+  // empty search is already served by the authenticated inventory bootstrap.
+  const previousInventorySearchRef = useRef(debouncedSearchQuery);
   useEffect(() => {
+    if (previousInventorySearchRef.current === debouncedSearchQuery) return;
+    previousInventorySearchRef.current = debouncedSearchQuery;
     setInventoryPage(1);
-    fetchAssets(debouncedSearchQuery);
-  }, [debouncedSearchQuery]);
+    if (isLoggedIn && user) void fetchAssets(debouncedSearchQuery);
+  }, [debouncedSearchQuery, isLoggedIn, user?.user_id]);
   // Compute derived categories
   const derivedCategories = useMemo(() => {
     return ['All', ...new Set(assets.map(a => (a as any).category || getUICategory(a.type)).filter(Boolean))] as string[];
