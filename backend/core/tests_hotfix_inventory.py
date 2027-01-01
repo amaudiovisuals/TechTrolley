@@ -368,3 +368,153 @@ class CompactScanIndexTests(TestCase):
         self.assertEqual(self.client.get('/api/assets/?scan_index=compact-v1').json()['results'], [])
         self.client.force_authenticate(None)
         self.assertEqual(self.client.get(self.compact_path).status_code, 401)
+
+class InventoryAvailabilityBatchTests(TestCase):
+    """Inventory reads must agree with the authoritative per-asset custody rules."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(User.objects.create_user('batch-availability-reader'))
+
+    def rows(self, **params):
+        response = self.client.get('/api/assets/', params)
+        self.assertEqual(response.status_code, 200)
+        data = response.data
+        if params.get('scan_index') == 'compact-v1':
+            return [dict(zip(data['shapes'][r[0]], r[1:])) for r in data['rows']]
+        return data if isinstance(data, list) else data['results']
+
+    def asset(self, sku, **kwargs):
+        # Historical/inconsistent records deliberately bypass mutation commands.
+        return Asset.objects.bulk_create([Asset(sku=sku, **kwargs)])[0]
+
+    def link(self, event, field, asset):
+        getattr(Conference, field).through.objects.create(conference_id=event.pk, asset_id=asset.pk)
+
+    def test_mixed_custody_matches_per_asset_serializer_and_remains_fresh(self):
+        from .models import ConsumableAllocation, QuantityAllocation, StaffAllocation, Employee
+        event = Conference.objects.create(name='Active')
+        second = Conference.objects.create(name='Second')
+        empty = Conference.objects.create(name='')
+        audit = Conference.objects.create(name='Audit', is_audit=True)
+        employee = Employee.objects.create(name='Synthetic employee')
+        supplier = SubrentalCompany.objects.create(name='Synthetic owner')
+        unit = self.asset('UNIT')
+        self.link(event, 'assets', unit)
+        self.link(second, 'crosscheck_assets', unit)
+        self.link(audit, 'assets', unit)
+        blank = self.asset('EMPTY-NAME')
+        self.link(empty, 'assets', blank)
+        audit_only = self.asset('AUDIT-ONLY')
+        self.link(audit, 'assets', audit_only)
+        parent = self.asset('KIT')
+        child = self.asset('CHILD', parent_asset=parent, subrental_company=supplier)
+        self.link(second, 'crosscheck_assets', child)
+        self.asset('ASSIGNED', assigned_to=employee)
+        staff = self.asset('STAFF')
+        StaffAllocation.objects.create(asset=staff, employee=employee)
+        self.asset('RESTRICTED', quantity=10, status='Missing')
+        self.asset('FLAGGED', quantity=10, flag='Required Service')
+        self.asset('DAMAGED', quantity=10, condition='Damaged')
+        self.asset('UNPROVED', quantity=10, status='In Use')
+        reusable = self.asset('REUSABLE', quantity=15, quantity_tracking=True)
+        QuantityAllocation.objects.create(asset=reusable, conference=event, reserved=2, dispatched=3, awaiting_verification=4)
+        for field in ('assets', 'crosscheck_assets', 'staged_assets'):
+            self.link(event, field, reusable)
+        self.link(audit, 'assets', reusable)
+        unknown = self.asset('LEGACY-BULK', quantity=10)
+        self.link(second, 'staged_assets', unknown)
+        consumable = self.asset('CONSUMABLE', type='Consumables', quantity=20)
+        ConsumableAllocation.objects.create(asset=consumable, conference=event, requested=5)
+        ConsumableAllocation.objects.create(asset=consumable, conference=second, requested=3, state='settled')
+        legacy = self.asset('LEGACY-CONSUMABLE', type='Consumables', quantity=8)
+        zero = self.asset('ZERO-LEGACY', type='Consumables', quantity=8)
+        physical = self.asset('PHYSICAL-CONSUMABLE', type='Consumables', quantity=8)
+        self.link(audit, 'staged_assets', physical)
+        Conference.objects.filter(pk=event.pk).update(consumable_data={
+            str(consumable.pk): {'requested': 5}, str(legacy.pk): {'requested': 2},
+            str(zero.pk): {'requested': 0}, '0'+str(zero.pk): {'requested': 7},
+        })
+        Conference.objects.filter(pk=second.pk).update(consumable_data={'unrelated': 'legacy'})
+        expected = {a.pk: dict(AssetSerializer(a).data) for a in Asset.objects.all()}
+        params = {'all': 'true', 'include_containers': 'true'}
+        normal = self.rows(**params)
+        self.assertEqual({r['id']: dict(r) for r in normal}, expected)
+        self.assertEqual(self.rows(**params, scan_index='compact-v1'), normal)
+        kit = self.rows(search='KIT')
+        self.assertEqual(kit, [expected[parent.pk]])
+        actual = {r['sku']: r['quantity_available'] for r in normal}
+        for sku, quantity in {'EMPTY-NAME': 0, 'AUDIT-ONLY': 1, 'REUSABLE': 6, 'LEGACY-BULK': 0,
+                              'CONSUMABLE': 15, 'LEGACY-CONSUMABLE': 0, 'ZERO-LEGACY': 8,
+                              'PHYSICAL-CONSUMABLE': 0, 'STAFF': 0, 'UNPROVED': 0}.items():
+            self.assertEqual(actual[sku], quantity, sku)
+        # A truthy non-dict legacy payload affects only untracked events.
+        Conference.objects.filter(pk=second.pk).update(consumable_data=['malformed'])
+        changed = {r['id']: r for r in self.rows(**params)}
+        self.assertEqual(changed[consumable.pk]['quantity_available'], 15)
+        self.assertEqual(changed[zero.pk]['quantity_available'], 0)
+        QuantityAllocation.objects.filter(asset=reusable).update(reserved=1)
+        StaffAllocation.objects.filter(asset=staff).update(returned_at=datetime.now(timezone.utc))
+        changed = {r['id']: r for r in self.rows(**params)}
+        self.assertEqual(changed[reusable.pk]['quantity_available'], 7)
+        self.assertEqual(changed[staff.pk]['quantity_available'], 1)
+
+    def test_temporary_attachment_semantics_without_duplicate_rows(self):
+        from .models import TruckChallan
+        event = Conference.objects.create(name='Event')
+        second = Conference.objects.create(name='Another')
+        truck = TruckChallan.objects.create(conference=event)
+        permanent = self.asset('PERMANENT')
+        assigned = self.asset('ASSIGNED-TEMP', is_temporary=True)
+        self.link(event, 'assets', assigned)
+        self.link(second, 'assets', assigned)
+        self.link(event, 'challan_assets', assigned)
+        truck.assets.through.objects.create(truckchallan_id=truck.pk, asset_id=assigned.pk)
+        challan = self.asset('CHALLAN-TEMP', is_temporary=True)
+        self.link(second, 'challan_assets', challan)
+        truck_only = self.asset('TRUCK-TEMP', is_temporary=True)
+        truck.assets.through.objects.create(truckchallan_id=truck.pk, asset_id=truck_only.pk)
+        for field in ('staged_assets', 'crosscheck_assets'):
+            self.link(event, field, self.asset(field, is_temporary=True))
+        self.asset('UNATTACHED-TEMP', is_temporary=True)
+        expected = sorted([permanent.pk, assigned.pk, challan.pk, truck_only.pk])
+        self.assertEqual(sorted(r['id'] for r in self.rows(all='true')), expected)
+        self.assertEqual(sorted(r['id'] for r in self.rows()), expected)
+
+    def test_mixed_bulk_query_budget_is_batched(self):
+        from .models import QuantityAllocation, ConsumableAllocation
+        event = Conference.objects.create(name='Synthetic allocations')
+        def add(i):
+            reusable = self.asset(f'BULK-{i}', quantity=10)
+            consumable = self.asset(f'CONSUMABLE-{i}', type='Consumables', quantity=10)
+            QuantityAllocation.objects.create(asset=reusable, conference=event, reserved=2)
+            ConsumableAllocation.objects.create(asset=consumable, conference=event, requested=2)
+        add(0)
+        with CaptureQueriesContext(connection) as small:
+            self.rows(all='true')
+        for i in range(1, 30):
+            add(i)
+        with CaptureQueriesContext(connection) as large:
+            rows = self.rows(all='true')
+        self.assertEqual(len(rows), 60)
+        self.assertTrue(all(r['quantity_available'] == 8 for r in rows))
+        self.assertLessEqual(len(large), len(small)+2, f'2 rows: {len(small)} SQL; 60 rows: {len(large)} SQL')
+        self.assertLessEqual(len(large), 30)
+
+    def test_batch_boundary_and_nested_membership(self):
+        # Force several ID batches without making every CI run a large fixture.
+        from .models import ConsumableAllocation
+        event = Conference.objects.create(name='Across batches')
+        assets = Asset.objects.bulk_create([
+            Asset(sku=f'BOUNDARY-{i}', type='Consumables', quantity=9) for i in range(8)
+        ])
+        ConsumableAllocation.objects.bulk_create([
+            ConsumableAllocation(asset=asset, conference=event, requested=2) for asset in assets
+        ])
+        parent = self.asset('BOUNDARY-KIT')
+        child = self.asset('BOUNDARY-CHILD', parent_asset=parent)
+        self.link(event, 'crosscheck_assets', child)
+        with patch('core.inventory_list_read._ID_BATCH_SIZE', 3):
+            rows = {r['id']: r for r in self.rows(all='true')}
+        self.assertTrue(all(rows[a.pk]['quantity_available'] == 7 for a in assets))
+        self.assertEqual(rows[parent.pk]['sub_assets'][0]['current_conference_name'], event.name)

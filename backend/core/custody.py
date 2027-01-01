@@ -50,26 +50,31 @@ def derived_status(asset, preserve_unproved_custody=False):
     return derive_status(asset_fields(asset), custody_state(asset), preserve_unproved_custody)
 
 
-def available_quantity(asset):
+def available_quantity(asset, *, read_state=None):
     if asset.stock_kind == 'led_case':
         return 0
     if asset.flag or asset.condition == 'Damaged' or asset.status in RESTRICTED_STATUSES or asset.assigned_to_id:
         return 0
-    staff_open = asset.annotated_staff_open if hasattr(asset,'annotated_staff_open') else asset.staff_allocations.filter(returned_at__isnull=True).exists()
+    if read_state is not None:
+        staff_open = read_state['staff_open']
+    else:
+        staff_open = asset.annotated_staff_open if hasattr(asset,'annotated_staff_open') else asset.staff_allocations.filter(returned_at__isnull=True).exists()
     if staff_open:
         return 0
     bulk = asset.quantity_tracking or asset.quantity != 1 or asset.type == 'Consumables'
     if not bulk:
         if asset.status in {'In Use', 'Crosscheck'}:
             return 0
-        # Inventory already annotates real custody. Reuse it on the hot list path.
+        if read_state is not None:
+            return 0 if read_state['current_conference'] is not None else asset.quantity
+        # Other read paths can supply the existing annotation.
         if hasattr(asset, 'annotated_conference'):
             return 0 if asset.annotated_conference is not None else asset.quantity
         from .models import Conference
         from django.db.models import Q
         held = Conference.objects.filter(is_audit=False).filter(Q(assets=asset) | Q(crosscheck_assets=asset)).exists()
         return 0 if held else asset.quantity
-    state = custody_state(asset)
+    state = read_state['bulk_state'] if read_state is not None else custody_state(asset)
     if state['legacy_quantity_unknown']:
         return 0
     if not state['held_quantity'] and not state['active_event_ids'] and not state['unchecked_event_ids'] and asset.status in {'In Use', 'Crosscheck'}:
