@@ -6,7 +6,7 @@ const { chromium, launchOptions } = require('./browser_runtime.cjs');
 const QR=require(path.join(ROOT,'frontend/node_modules/qrcode'));
 (async()=>{
  const backend=spawn(process.env.TT_TEST_PYTHON||path.join(ROOT,'backend/venv/bin/python'),[path.join(__dirname,'conference_camera_test_server.py')],{cwd:ROOT,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'},stdio:['ignore','pipe','pipe']});
- let log='',timer,server,browser,closing=false,disconnected=false,transport=Promise.resolve();const checks=[],errors=[],writes=[];
+ let log='',timer,server,browser,closing=false,disconnected=false,transport=Promise.resolve();const checks=[],errors=[],writes=[],assetReads=[];
  const check=async(name,run)=>{console.error(`Checking: ${name}`);await run();checks.push(name);};
  const ready=new Promise((resolve,reject)=>{timer=setTimeout(()=>reject(Error(log)),20000);backend.stdout.on('data',d=>{log+=d;if(log.includes('SYNTHETIC_CONFERENCE_CAMERA_READY')){clearTimeout(timer);resolve();}});backend.stderr.on('data',d=>{log+=d;});backend.once('exit',code=>reject(Error(`Fixture exited ${code}: ${log}`)));});
  try{
@@ -22,6 +22,7 @@ const QR=require(path.join(ROOT,'frontend/node_modules/qrcode'));
    const headers={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*','Access-Control-Allow-Methods':'*'};
    if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});
    if(req.method()!=='GET')writes.push({path:url.pathname,body:req.postDataJSON()});
+   if(req.method()==='GET'&&url.pathname.endsWith('/assets/'))assetReads.push({all:url.searchParams.get('all')==='true',compact:url.searchParams.get('scan_index')==='compact-v1'});
    if(disconnected&&url.pathname.endsWith('/asset-commands/'))return route.abort('internetdisconnected');
    try{const task=transport.then(()=>route.fetch({url:`http://127.0.0.1:4362${url.pathname}${url.search}`}));transport=task.then(()=>{},()=>{});const response=await task;return route.fulfill({response,headers:{...response.headers(),...headers}});}catch(error){if(!closing)errors.push(error.message);return route.abort().catch(()=>{});}
   });
@@ -38,7 +39,18 @@ const QR=require(path.join(ROOT,'frontend/node_modules/qrcode'));
   const openEvent=async()=>{await page.addStyleTag({content:'.fa-solid{display:inline-block;min-width:1em;min-height:1em}'});await page.getByRole('button',{name:'Conference',exact:true}).first().click();await page.locator('button[title="Edit Conference Details"]:visible').first().click();};
   const camera=()=>page.getByRole('dialog',{name:'Camera scanner'});
   const scan=async action=>{const response=page.waitForResponse(r=>r.url().endsWith('/asset-commands/'));await page.getByTitle('Scan with Camera',{exact:true}).first().click();const saved=await response;assert.equal(saved.status(),200,await saved.text());assert.equal(writes.at(-1).body.action,action);await page.getByText('✅ Movement saved',{exact:true}).waitFor();assert(await camera().isVisible(),'Conference camera must stay open');await camera().getByRole('button',{name:'Close Scanner',exact:true}).click();await page.waitForFunction(()=>window.__streams.every(s=>s.getTracks().every(t=>t.readyState==='ended')));};
-  await page.goto('http://127.0.0.1:4361/');await openEvent();await page.getByRole('button',{name:'Requirements',exact:true}).click();
+  const boot=page.waitForResponse(r=>new URL(r.url()).searchParams.get('scan_index')==='compact-v1');
+  await page.goto('http://127.0.0.1:4361/');
+  await check('Authenticated startup reads compact inventory without a redundant ordinary all-assets request',async()=>{
+   const response=await boot;assert.equal(response.status(),200);
+   // Development StrictMode may run the startup effect twice. Neither setup
+   // should request the ordinary full inventory alongside the scan index.
+   await page.getByRole('button',{name:'Conference',exact:true}).first().waitFor();
+   assert(assetReads.some(r=>r.all&&r.compact));
+   assert.equal(assetReads.filter(r=>r.all&&!r.compact).length,0);
+   const data=await response.json();assert.equal(data.format,'tt-scan-index-v1');
+  });
+  await openEvent();await page.getByRole('button',{name:'Requirements',exact:true}).click();
   await check('Offline held QR repeats after the decoder window keep one saved request and no server stage',async()=>{
    disconnected=true;await page.getByTitle('Scan with Camera',{exact:true}).first().click();await page.getByText(/Movement not confirmed:/).waitFor();
    await page.waitForTimeout(4600);
