@@ -112,38 +112,32 @@ from rest_framework.permissions import AllowAny
 @transaction.atomic
 def asset_list(request):
     if request.method == 'GET':
-        from django.db.models import OuterRef, Subquery, Prefetch
-        from django.db.models.functions import Coalesce
-        from .models import Conference, SubrentalTicketItem
-        from django.db.models import Value
+        from django.db.models import Exists, OuterRef, Prefetch
+        from .models import Conference, SubrentalTicketItem, TruckChallan
+        from .inventory_list_read import prepare_inventory_read
 
-        # Optimized subqueries to get the current conference name without N+1 hits
-        assigned_qs = Conference.objects.filter(assets=OuterRef('pk'), is_audit=False).order_by('pk').values('name')[:1]
-        crosscheck_qs = Conference.objects.filter(crosscheck_assets=OuterRef('pk'), is_audit=False).order_by('pk').values('name')[:1]
-
-        # Filter by subrental company if provided
         subrental_company_id = request.query_params.get('subrental_company_id')
-        
-        assets_query = Asset.objects.annotate(
-            annotated_conference=Coalesce(Subquery(assigned_qs), Subquery(crosscheck_qs), Value(None))
-        ).select_related('assigned_to', 'parent_asset', 'subrental_company', 'led_panel_record__case__source_asset', 'led_case_conversion').prefetch_related(
+
+        assets_query = Asset.objects.select_related(
+            'assigned_to', 'parent_asset', 'subrental_company',
+            'led_panel_record__case__source_asset', 'led_case_conversion',
+        ).prefetch_related(
             'sub_assets',
             'sub_assets__assigned_to',
             'assigned_conferences',
-            # Match the serializer's joined ticket/history lookup in one batch.
             Prefetch('ticket_items',
                      queryset=SubrentalTicketItem.objects.select_related('ticket__conference'),
                      to_attr='_deployment_history_ticket_items'),
         )
-        from .models import StaffAllocation
-        from django.db.models import Exists
-        assets_query = assets_query.annotate(annotated_staff_open=Exists(StaffAllocation.objects.filter(asset=OuterRef('pk'),returned_at__isnull=True)))
 
-        # Exclude temporary items created inside subrental tickets from all inventory views,
-        # but keep temporary/ad-hoc items that were attached to a conference, challan, or truck challan
+        # Semijoins preserve attachment-based inclusion without multiplying
+        # asset rows across several historical M2M relations and DISTINCT.
         assets_query = assets_query.filter(
-            Q(is_temporary=False) | Q(assigned_conferences__isnull=False) | Q(challan_conferences__isnull=False) | Q(truck_challans__isnull=False)
-        ).distinct()
+            Q(is_temporary=False)
+            | Q(Exists(Conference.assets.through.objects.filter(asset_id=OuterRef('pk'))))
+            | Q(Exists(Conference.challan_assets.through.objects.filter(asset_id=OuterRef('pk'))))
+            | Q(Exists(TruckChallan.assets.through.objects.filter(asset_id=OuterRef('pk'))))
+        )
 
         is_all_query = request.GET.get('all') == 'true'
         if not (is_all_query and request.query_params.get('include_containers') == 'true'):
@@ -165,7 +159,7 @@ def asset_list(request):
         
         assets = assets_query.annotate(
             sort_name=Lower(Coalesce('alias_name', 'sku'))
-        ).order_by('sort_name')
+        ).order_by('sort_name', 'pk')
         
         search_query = request.GET.get('search', '').strip()
         if search_query:
@@ -186,7 +180,8 @@ def asset_list(request):
         from rest_framework.pagination import PageNumberPagination
 
         if request.GET.get('all') == 'true':
-            serializer = AssetSerializer(assets, many=True)
+            rows = list(assets)
+            serializer = AssetSerializer(rows, many=True, context={'inventory_list_read': prepare_inventory_read(rows)})
             if request.query_params.get('include_containers') == 'true' and request.query_params.get('scan_index') == 'compact-v1':
                 from .scan_index import pack_scan_index
                 return Response(pack_scan_index(serializer.data))
@@ -195,7 +190,7 @@ def asset_list(request):
         paginator = PageNumberPagination()
         paginator.page_size = 50
         paginated_assets = paginator.paginate_queryset(assets, request)
-        serializer = AssetSerializer(paginated_assets, many=True)
+        serializer = AssetSerializer(paginated_assets, many=True, context={'inventory_list_read': prepare_inventory_read(paginated_assets)})
         return paginator.get_paginated_response(serializer.data)
     elif request.method == 'POST':
         lock_inventory_identifiers()

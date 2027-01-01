@@ -102,6 +102,9 @@ class SubAssetSerializer(serializers.ModelSerializer):
 
     def get_current_conference_name(self, obj):
         from .custody import current_conference_name
+        snapshot = self.context.get('inventory_list_read')
+        if snapshot is not None:
+            return snapshot['conference_names'][obj.pk]
         return current_conference_name(obj)
 
 class AssetSerializer(serializers.ModelSerializer):
@@ -152,7 +155,8 @@ class AssetSerializer(serializers.ModelSerializer):
 
     def get_quantity_available(self, obj):
         from .custody import available_quantity
-        return available_quantity(obj)
+        snapshot = self.context.get('inventory_list_read')
+        return available_quantity(obj, read_state=snapshot['availability'][obj.pk] if snapshot is not None else None)
 
     def get_led_case(self, obj):
         if obj.stock_kind != 'led_case':
@@ -243,6 +247,9 @@ class AssetSerializer(serializers.ModelSerializer):
 
     def get_current_conference_name(self, obj):
         from .custody import current_conference_name
+        snapshot = self.context.get('inventory_list_read')
+        if snapshot is not None:
+            return snapshot['conference_names'][obj.pk]
         return current_conference_name(obj)
 
     def get_deployment_history(self, obj):
@@ -259,7 +266,10 @@ class AssetSerializer(serializers.ModelSerializer):
                 for item in items:
                     history.append({'name': item.ticket.conference.name, 'date': item.ticket.created_at.isoformat()})
         except: pass
-        return sorted(history, key=lambda x: (x['date'] or ''), reverse=True)
+        # Dates can tie (including undated records); the relation has no
+        # default ordering. Keep date-descending history deterministic across
+        # prefetched and ordinary serializers, regardless of database plan.
+        return sorted(history, key=lambda x: (x['date'] or '', x['name']), reverse=True)
 
     def validate_sku(self, value):
         """
