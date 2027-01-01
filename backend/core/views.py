@@ -159,7 +159,7 @@ def asset_list(request):
         
         assets = assets_query.annotate(
             sort_name=Lower(Coalesce('alias_name', 'sku'))
-        ).order_by('sort_name')
+        ).order_by('sort_name', 'pk')
         
         search_query = request.GET.get('search', '').strip()
         if search_query:

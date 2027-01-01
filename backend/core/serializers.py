@@ -266,7 +266,10 @@ class AssetSerializer(serializers.ModelSerializer):
                 for item in items:
                     history.append({'name': item.ticket.conference.name, 'date': item.ticket.created_at.isoformat()})
         except: pass
-        return sorted(history, key=lambda x: (x['date'] or ''), reverse=True)
+        # Dates can tie (including undated records); the relation has no
+        # default ordering. Keep date-descending history deterministic across
+        # prefetched and ordinary serializers, regardless of database plan.
+        return sorted(history, key=lambda x: (x['date'] or '', x['name']), reverse=True)
 
     def validate_sku(self, value):
         """

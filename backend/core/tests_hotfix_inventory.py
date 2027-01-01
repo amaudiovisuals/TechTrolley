@@ -439,8 +439,17 @@ class InventoryAvailabilityBatchTests(TestCase):
         expected = {a.pk: dict(AssetSerializer(a).data) for a in Asset.objects.all()}
         params = {'all': 'true', 'include_containers': 'true'}
         normal = self.rows(**params)
-        self.assertEqual({r['id']: dict(r) for r in normal}, expected)
+        by_id = {r['id']: dict(r) for r in normal}
+        self.assertEqual(set(by_id), set(expected))
+        for asset_id, record in expected.items():
+            self.assertEqual(set(by_id[asset_id]), set(record))
+            for field, value in record.items():
+                with self.subTest(asset=record['sku'], field=field):
+                    self.assertEqual(by_id[asset_id][field], value)
         self.assertEqual(self.rows(**params, scan_index='compact-v1'), normal)
+        self.assertEqual(by_id[unit.pk]['deployment_history'], [
+            {'name': 'Audit', 'date': None}, {'name': 'Active', 'date': None},
+        ])
         kit = self.rows(search='KIT')
         self.assertEqual(kit, [expected[parent.pk]])
         actual = {r['sku']: r['quantity_available'] for r in normal}
@@ -518,3 +527,9 @@ class InventoryAvailabilityBatchTests(TestCase):
             rows = {r['id']: r for r in self.rows(all='true')}
         self.assertTrue(all(rows[a.pk]['quantity_available'] == 7 for a in assets))
         self.assertEqual(rows[parent.pk]['sub_assets'][0]['current_conference_name'], event.name)
+
+
+    def test_inventory_pagination_ties_are_stable(self):
+        assets = Asset.objects.bulk_create([Asset(sku=f'SAME-SORT-{i:03}', alias_name='Same name') for i in range(55)])
+        self.assertEqual([r['id'] for r in self.rows()], [a.pk for a in assets[:50]])
+        self.assertEqual([r['id'] for r in self.rows(page=2)], [a.pk for a in assets[50:]])
